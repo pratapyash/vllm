@@ -23,6 +23,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import MultiModalDataDict, PromptType, TokensPrompt
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models import SupportsPP
@@ -35,6 +36,7 @@ from vllm.model_executor.models.whisper_causal import WhisperCausalEncoder
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
     NestedTensors,
 )
@@ -303,6 +305,7 @@ class VoxtralForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsTranscription
 ):
     supported_languages = ISO639_1_SUPPORTED_LANGS
+    supports_tower_connector_lora = True
     # transformers' currently has limited support for MistralCommon backend
     # and cached_get_processor. Let's skip until fixed
     skip_warmup_audio_preprocessing = True
@@ -342,6 +345,7 @@ class VoxtralForConditionalGeneration(
             self.audio_language_adapter = AudioLanguageAdapter(
                 hidden_size=config.audio_config.d_model * self.downsample_factor,
                 dim=config.text_config.hidden_size,
+                prefix=maybe_prefix(prefix, "audio_language_adapter"),
             )
 
         self.make_empty_intermediate_tensors = (
@@ -355,6 +359,20 @@ class VoxtralForConditionalGeneration(
             connector="audio_language_adapter",
             tower_model=["whisper_encoder"],
         )
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
+        # The encoder always runs on whole 30 s chunks.
+        chunk = self.config.audio_config.max_source_positions
+        num_chunks = math.ceil(num_mm_embeds / (chunk // self.downsample_factor))
+        tower_tokens = num_chunks * chunk
+        return tower_tokens, tower_tokens // self.downsample_factor
 
     def forward(
         self,
@@ -650,14 +668,18 @@ class VoxtralForConditionalGeneration(
 
 
 class AudioLanguageAdapter(nn.Module):
-    def __init__(self, hidden_size: int, dim: int) -> None:
+    def __init__(self, hidden_size: int, dim: int, prefix: str = "") -> None:
         super().__init__()
-        self.w_in = nn.Linear(hidden_size, dim, bias=False)
+        self.w_in = ReplicatedLinear(
+            hidden_size, dim, bias=False, prefix=f"{prefix}.w_in"
+        )
         self.gelu = nn.GELU()
-        self.w_out = nn.Linear(dim, dim, bias=False)
+        self.w_out = ReplicatedLinear(dim, dim, bias=False, prefix=f"{prefix}.w_out")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w_out(self.gelu(self.w_in(x)))
+        x, _ = self.w_in(x)
+        x, _ = self.w_out(self.gelu(x))
+        return x
 
 
 class VoxtralEncoderModel(nn.Module):
